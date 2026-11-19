@@ -1,4 +1,5 @@
-"""ENGR 315 | Nonlinear Systems | Example 2: SciPy's built-in solvers.
+"""
+ENGR 315 | Nonlinear Systems | Example 2: SciPy's built-in solvers.
 
 Same water-tank problem as Example 1. Compare SciPy's Powell hybrid
 method with Broyden's first method and explore different initial guesses.
