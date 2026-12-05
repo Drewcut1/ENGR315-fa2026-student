@@ -11,6 +11,11 @@ This document serves to calculate dimensions of a trebuchet via optimization met
 # Import 
 import numpy as np
 
+# Simulation Parameters
+sim_time = 5 # seconds
+max_iterations = 1000
+max_residual = 
+
 # Dimensions of arm
 L_1 = 10 # Feet lenght of the arm
 L_2 = 10 # Initial length of the sling
@@ -61,6 +66,8 @@ v_max = (dx2dt2 ** 2 + dy2dt2 ** 2)**0.5
 distance = v_max ** 2 / (grav)
 
 # Iteration
+
+for iter in range(max_iterations + 1):
 
 
 

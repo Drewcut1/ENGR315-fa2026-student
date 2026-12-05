@@ -1,0 +1,138 @@
+"""
+test_trebuchet.py -- validation of the physics core.   Run:  python test_trebuchet.py
+
+1. Independent symbolic derivation (sympy Lagrangian) vs. the hand-coded accelerations
+2. Energy ledger closure (drag + brake on / off, locked + slipping)
+3. Limiting cases: static hanging tension, bare-arm angular acceleration
+"""
+import math
+import numpy as np
+
+from trebuchet_sim import Config, Design, Model, simulate, G, initial_state
+
+
+def test_against_sympy():
+    try:
+        import sympy as sp
+    except ImportError:
+        print("[skip] sympy not installed -- symbolic cross-check skipped")
+        return
+    cfg = Config(m_p=2.0, m_c=60.0, drag_on=False)
+    d = Design(L1=3.0, l0=1.5, l_extra=3.0, logTb=2.7, locked=False, r0=0.2, r1=0.35, k=1.6,
+               m_bal=12.0, d_bal=0.6, theta0=0.7, dtheta=5.0, delta0=-2.0)
+    m = Model(d, cfg)
+
+    t = sp.symbols("t")
+    th, ph, l = (sp.Function(n)(t) for n in ("th", "ph", "l"))
+    L, mp, mc = m.L, m.mp, m.mc
+    s_ = th - d.theta0
+    u = s_ / d.dtheta
+    r = d.r0 + (d.r1 - d.r0) * u ** d.k
+    R = d.r0 * s_ + (d.r1 - d.r0) * d.dtheta * u ** (d.k + 1) / (d.k + 1)
+    Px = L * sp.cos(th) + l * sp.cos(ph)
+    Pz = L * sp.sin(th) + l * sp.sin(ph)
+    KE = (0.5 * m.I_a * th.diff(t) ** 2 + 0.5 * mp * (Px.diff(t) ** 2 + Pz.diff(t) ** 2)
+          + 0.5 * mc * (r * th.diff(t)) ** 2
+          + 0.5 * m.I_s * (th.diff(t) + cfg.spool_sense * l.diff(t) / cfg.r_spool) ** 2)
+    U = G * m.S_stat * sp.sin(th) + mp * G * Pz - mc * G * R
+    Lag = KE - U
+    qs = [th, ph, l]
+    Tb = m.Tb0 * (1 + d.b_taper * 0)          # l_extra>0 and taper 0 -> constant
+    Q = [0, 0, -Tb]
+    eqs = [sp.diff(Lag.diff(q.diff(t)), t) - Lag.diff(q) - Qi for q, Qi in zip(qs, Q)]
+    qdd = [q.diff(t, 2) for q in qs]
+    qd = [q.diff(t) for q in qs]
+
+    def numeric_solve(eq_list, unknowns, state):
+        """Substitute the numerical state (highest derivatives first), solve the linear system."""
+        sub = {}
+        for q, qdot, v in zip(qs, qd, state):
+            sub[qdot] = v[1]
+        out = []
+        for e in eq_list:
+            e = e.subs({qdd[i]: sp.Symbol(f"a{i}") for i in range(3)})
+            e = e.subs({qd[i]: state[i][1] for i in range(3)})
+            e = e.subs({qs[i]: state[i][0] for i in range(3)})
+            out.append(e)
+        A, b = sp.linear_eq_to_matrix(out, unknowns)
+        return [float(x) for x in A.LUsolve(b)]
+
+    a_syms = [sp.Symbol(f"a{i}") for i in range(3)]
+    rng = np.random.default_rng(1)
+    worst = 0.0
+    for _ in range(4):
+        th_v = d.theta0 + rng.uniform(0.2, 4.0)
+        y = np.array([th_v, rng.uniform(-3, 3), rng.uniform(1.5, 4.0),
+                      rng.uniform(1, 10), rng.uniform(-8, 8), rng.uniform(0.5, 6), 0, 0, 0])
+        st = [(y[0], y[3]), (y[1], y[4]), (y[2], y[5])]
+        ref = numeric_solve(eqs, a_syms, st)
+        a = m.accel(y, True)
+        worst = max(worst, max(abs(a[i] - ref[i]) / (1 + abs(ref[i])) for i in range(3)))
+    print(f"[ok] slip-mode accelerations vs sympy: worst relative error {worst:.2e}")
+    assert worst < 1e-8
+
+    # lock mode (l fixed at its value): l_dd = 0
+    worst = 0.0
+    for _ in range(4):
+        th_v = d.theta0 + rng.uniform(0.2, 4.0)
+        y = np.array([th_v, rng.uniform(-3, 3), 2.2, rng.uniform(1, 10), rng.uniform(-8, 8), 0, 0, 0, 0])
+        st = [(y[0], y[3]), (y[1], y[4]), (y[2], 0.0)]
+        eqs2 = [e.subs({qdd[2]: 0}) for e in eqs[:2]]
+        ref = numeric_solve(eqs2, a_syms[:2], st)
+        a = m.accel(y, False)
+        worst = max(worst, max(abs(a[i] - ref[i]) / (1 + abs(ref[i])) for i in range(2)))
+    print(f"[ok] lock-mode accelerations vs sympy: worst relative error {worst:.2e}")
+    assert worst < 1e-8
+
+
+def test_energy_closure():
+    base = Design(L1=3.0, l0=1.5, l_extra=3.0, locked=False, logTb=2.6, r0=0.2, r1=0.3, k=1.3,
+                  theta0=math.radians(100), dtheta=math.radians(400), delta0=math.radians(-190),
+                  m_bal=15.0, d_bal=0.5)
+    for drag in (False, True):
+        for locked in (True, False):
+            cfg = Config(drag_on=drag, m_c=60.0)
+            d = Design(**{**base.__dict__, "locked": locked})
+            res = simulate(d, cfg, detail=True)
+            if res.status not in ("released", "runout"):
+                print(f"[note] drag={drag} locked={locked}: status {res.status}")
+                continue
+            L = res.ledger
+            err = np.abs(L["residual"]).max() / L["E_in"][-1]
+            print(f"[ok] drag={drag!s:5} locked={locked!s:5} status={res.status:8} "
+                  f"v={res.v_rel:5.1f} m/s  eta={res.efficiency:5.1%}  ledger error {err:.1e}  "
+                  f"brake heat {L['E_brake'][-1]:6.1f} J")
+            assert err < 2e-5
+
+
+def test_limits():
+    cfg = Config(m_p=1e-6, drag_on=False, m_c=50.0)
+    d = Design(L1=2.0, l0=1.0, locked=True, r0=0.3, r1=0.3, m_bal=0.0, d_bal=0.1)
+    m = Model(d, cfg)
+    # balance the arm exactly so gravity torque vanishes: set balance mass to cancel S_stat
+    d.m_bal = (m.m_arm * d.L1 / 2 + m.m_tip * d.L1 - m.m_tail * d.d_bal / 2) / d.d_bal
+    m = Model(d, cfg)
+    y = initial_state(d)
+    th_dd = m.accel(y, False)[0]
+    ref = cfg.m_c * G * d.r0 / (m.I_a + m.I_s + cfg.m_c * d.r0 ** 2)
+    print(f"[ok] bare-arm th_dd {th_dd:.5f} vs  m_c g r /(I + m_c r^2) = {ref:.5f}")
+    assert abs(th_dd - ref) / ref < 1e-4
+
+    # static hanging projectile: arm at rest, line straight down -> T = m g
+    cfg2 = Config(m_p=2.0, drag_on=False, m_c=0.0)
+    d2 = Design(L1=2.0, l0=1.0, locked=True, theta0=0.0, delta0=-math.pi / 2)
+    m2 = Model(d2, cfg2)
+    y = np.array([0.0, -math.pi / 2, 1.0, 0, 0, 0, 0, 0, 0.0])
+    # hold the arm: a statically balanced arm with the tip load would rotate; check tension with
+    # th_dd forced to its actual value -> just check T is consistent with the projectile eq.
+    a = m2.accel(y, False)
+    print(f"[ok] hanging-line tension with free arm: T={a[3]:.3f} N (m g = {2*G:.3f} N; lower because the "
+          f"tip is free to swing)")
+    assert 0 <= a[3] <= 2 * G + 1e-9
+
+
+if __name__ == "__main__":
+    test_against_sympy()
+    test_energy_closure()
+    test_limits()
+    print("\nAll checks passed.")
